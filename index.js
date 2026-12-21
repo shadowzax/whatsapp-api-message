@@ -15,12 +15,14 @@ import path from 'path';
 const app = express();
 
 const HOST = '68.168.30.100';
-const PORT = 9954;
+const PORT = 5004;
 const HOST_URL = `http://${HOST}:${PORT}`;
 
 const AUTH_DIR = path.join(process.cwd(), 'auth_info');
 const MESSAGES_FILE = path.join(process.cwd(), 'sent_messages.json');
 const MAX_SENT_MESSAGES = 500;
+const MAX_LOGS = 500;
+const MAX_QR_HISTORY = 20;
 
 app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: true }));
@@ -36,6 +38,7 @@ const state = {
     lastError: null,
     lastConnected: null,
     lastDisconnected: null,
+    lastReset: null,
     sendQueue: 0
 };
 
@@ -48,6 +51,42 @@ let connectionGeneration = 0;
 let shutdownFlag = false;
 let sendQueue = Promise.resolve();
 let sentMessages = [];
+let qrHistory = [];
+let logs = [];
+let qrHistorySeq = 0;
+let logsSeq = 0;
+let lastStoredQr = null;
+let resetting = false;
+
+function addLog(level, args) {
+    try {
+        const parts = [];
+        for (const a of args) {
+            if (typeof a === 'string') parts.push(a);
+            else if (a instanceof Error) parts.push(a.stack || a.message || String(a));
+            else {
+                try { parts.push(JSON.stringify(a)); }
+                catch (_) { parts.push(String(a)); }
+            }
+        }
+        logsSeq++;
+        logs.unshift({
+            level,
+            message: parts.join(' '),
+            timestamp: new Date().toISOString(),
+            seq: logsSeq
+        });
+        if (logs.length > MAX_LOGS) logs.length = MAX_LOGS;
+    } catch (_) {}
+}
+
+const _consoleLog = console.log.bind(console);
+const _consoleError = console.error.bind(console);
+const _consoleWarn = console.warn.bind(console);
+
+console.log = (...args) => { addLog('info', args); _consoleLog(...args); };
+console.error = (...args) => { addLog('error', args); _consoleError(...args); };
+console.warn = (...args) => { addLog('warn', args); _consoleWarn(...args); };
 
 function safeMessageId(message) {
     return message?.key?.id || null;
@@ -134,11 +173,10 @@ function enqueueSend(callback) {
 async function initializeAuth() {
     await fs.mkdir(AUTH_DIR, { recursive: true });
     const result = await useMultiFileAuthState(AUTH_DIR);
-    authState = result.state;
-    saveCreds = result.saveCreds;
     console.log('WhatsApp authentication initialized');
     console.log('Auth directory:', AUTH_DIR);
-    console.log('Registered:', !!authState.creds.registered);
+    console.log('Registered:', !!result.state.creds.registered);
+    return result;
 }
 
 async function sendText(phone, message) {
@@ -215,7 +253,10 @@ async function connectToWhatsApp() {
     const generation = ++connectionGeneration;
     try {
         if (!authState) {
-            await initializeAuth();
+            const result = await initializeAuth();
+            if (generation !== connectionGeneration) return;
+            authState = result.state;
+            saveCreds = result.saveCreds;
         }
         let version;
         try {
@@ -225,6 +266,7 @@ async function connectToWhatsApp() {
         } catch (error) {
             console.warn('Could not fetch WhatsApp version:', error.message);
         }
+        if (generation !== connectionGeneration) return;
         const socket = makeWASocket({
             version,
             auth: authState,
@@ -253,11 +295,24 @@ async function connectToWhatsApp() {
             const { connection, qr, lastDisconnect } = update;
             if (qr) {
                 state.qr = qr;
-                try {
-                    state.qrImage = await QRCode.toDataURL(qr);
-                } catch (error) {
-                    state.lastError = error.message;
-                    console.error('QR error:', error);
+                if (qr !== lastStoredQr) {
+                    lastStoredQr = qr;
+                    try {
+                        const img = await QRCode.toDataURL(qr);
+                        state.qrImage = img;
+                        qrHistorySeq++;
+                        qrHistory.unshift({
+                            qr: img,
+                            timestamp: new Date().toISOString(),
+                            seq: qrHistorySeq
+                        });
+                        if (qrHistory.length > MAX_QR_HISTORY) {
+                            qrHistory.length = MAX_QR_HISTORY;
+                        }
+                    } catch (error) {
+                        state.lastError = error.message;
+                        console.error('QR error:', error);
+                    }
                 }
             }
             if (connection === 'connecting') {
@@ -333,8 +388,8 @@ async function connectToWhatsApp() {
         console.error('WhatsApp connection error:', error);
         if (generation === connectionGeneration) {
             client = null;
+            scheduleReconnect();
         }
-        scheduleReconnect();
     }
 }
 
@@ -385,7 +440,7 @@ body{
 .header-actions{
   display:flex;
   align-items:center;
-  gap:12px;
+  gap:10px;
   flex-wrap:wrap;
 }
 .endpoint{
@@ -425,6 +480,51 @@ body{
   text-align:center;
   line-height:1.4;
 }
+.toggle-btn{
+  background:#1e293b;
+  color:#cbd5e1;
+  border:1px solid #334155;
+  border-radius:10px;
+  padding:10px 16px;
+  font-size:13px;
+  font-weight:600;
+  font-family:inherit;
+  cursor:pointer;
+  display:inline-flex;
+  align-items:center;
+  gap:8px;
+  transition:background .15s ease,transform .1s ease;
+}
+.toggle-btn:hover{background:#283548}
+.toggle-btn:active{transform:scale(.97)}
+.toggle-btn .badge{
+  background:rgba(255,255,255,.1);
+  padding:2px 8px;
+  border-radius:20px;
+  font-size:11px;
+  font-weight:700;
+  min-width:22px;
+  text-align:center;
+  line-height:1.4;
+}
+.reset-btn{
+  background:#7f1d1d;
+  color:#fecaca;
+  border:1px solid #991b1b;
+  border-radius:10px;
+  padding:10px 16px;
+  font-size:13px;
+  font-weight:600;
+  font-family:inherit;
+  cursor:pointer;
+  display:inline-flex;
+  align-items:center;
+  gap:8px;
+  transition:background .15s ease,transform .1s ease;
+}
+.reset-btn:hover{background:#991b1b}
+.reset-btn:active{transform:scale(.97)}
+.reset-btn:disabled{opacity:.6;cursor:not-allowed}
 .grid{
   display:grid;
   grid-template-columns:repeat(3,1fr);
@@ -442,6 +542,8 @@ body{
 .qr-card{grid-column:span 2;text-align:center;min-height:380px}
 .info-card{grid-column:span 1}
 .messages-card{grid-column:span 3}
+.qr-history-card{grid-column:span 3}
+.logs-card{grid-column:span 3}
 .dot{
   display:inline-block;
   width:12px;
@@ -630,14 +732,118 @@ body{
   padding:40px 20px;
   font-size:13px;
 }
+.qr-history-list{
+  display:grid;
+  grid-template-columns:repeat(auto-fill, minmax(180px, 1fr));
+  gap:16px;
+  max-height:600px;
+  overflow-y:auto;
+  padding-right:4px;
+}
+.qr-history-list::-webkit-scrollbar{width:8px}
+.qr-history-list::-webkit-scrollbar-track{background:#0f172a;border-radius:4px}
+.qr-history-list::-webkit-scrollbar-thumb{background:#334155;border-radius:4px}
+.qr-history-item{
+  background:#0f172a;
+  border:1px solid #1e293b;
+  border-radius:12px;
+  padding:12px;
+  text-align:center;
+  transition:border-color .15s ease;
+}
+.qr-history-item:hover{border-color:#334155}
+.qr-history-item img{
+  width:100%;
+  aspect-ratio:1;
+  object-fit:contain;
+  background:#fff;
+  border-radius:8px;
+  padding:8px;
+  display:block;
+}
+.qr-history-time{
+  color:#94a3b8;
+  font-size:11px;
+  margin-top:10px;
+  font-family:'SF Mono',Monaco,Consolas,monospace;
+  direction:ltr;
+}
+.qr-history-empty{
+  text-align:center;
+  color:#64748b;
+  padding:40px 20px;
+  font-size:13px;
+  grid-column:1/-1;
+}
+.logs-list{
+  display:flex;
+  flex-direction:column;
+  gap:8px;
+  max-height:600px;
+  overflow-y:auto;
+  padding-right:4px;
+  font-family:'SF Mono',Monaco,Consolas,monospace;
+  font-size:12px;
+}
+.logs-list::-webkit-scrollbar{width:8px}
+.logs-list::-webkit-scrollbar-track{background:#0f172a;border-radius:4px}
+.logs-list::-webkit-scrollbar-thumb{background:#334155;border-radius:4px}
+.log-entry{
+  background:#0f172a;
+  border:1px solid #1e293b;
+  border-left:3px solid #334155;
+  border-radius:8px;
+  padding:10px 14px;
+  display:flex;
+  gap:12px;
+  align-items:flex-start;
+  direction:ltr;
+  text-align:left;
+}
+.log-entry.log-info{border-left-color:#3b82f6}
+.log-entry.log-warn{border-left-color:#f59e0b}
+.log-entry.log-error{border-left-color:#ef4444}
+.log-level{
+  font-weight:700;
+  text-transform:uppercase;
+  font-size:10px;
+  padding:2px 6px;
+  border-radius:4px;
+  flex-shrink:0;
+  min-width:52px;
+  text-align:center;
+}
+.log-info .log-level{background:#1e3a8a;color:#93c5fd}
+.log-warn .log-level{background:#78350f;color:#fcd34d}
+.log-error .log-level{background:#7f1d1d;color:#fecaca}
+.log-message{
+  flex:1;
+  color:#cbd5e1;
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  line-height:1.5;
+}
+.log-time{
+  color:#64748b;
+  font-size:11px;
+  white-space:nowrap;
+  flex-shrink:0;
+}
+.logs-empty{
+  text-align:center;
+  color:#64748b;
+  padding:40px 20px;
+  font-size:13px;
+}
 @media(max-width:768px){
   .container{padding:24px 0 40px}
   .grid{grid-template-columns:1fr}
-  .status-card,.qr-card,.info-card,.messages-card{grid-column:span 1}
+  .status-card,.qr-card,.info-card,.messages-card,.qr-history-card,.logs-card{grid-column:span 1}
   .qr-box{width:220px;height:220px}
   .message-item{flex-wrap:wrap}
   .header{flex-direction:column;align-items:flex-start}
   .brand{font-size:22px}
+  .qr-history-list{grid-template-columns:repeat(auto-fill, minmax(140px, 1fr))}
 }
 </style>
 </head>
@@ -650,10 +856,19 @@ body{
   </div>
   <div class="header-actions">
     <span class="endpoint">http://${HOST}:${PORT}</span>
+    <button class="toggle-btn" id="toggleQrHistory">
+      <span>QR History</span>
+      <span class="badge" id="qrHistoryBadge">0</span>
+    </button>
+    <button class="toggle-btn" id="toggleLogs">
+      <span>Logs</span>
+      <span class="badge" id="logsBadge">0</span>
+    </button>
     <button class="messages-btn" id="toggleMessages">
       <span id="toggleBtnText">Show Messages</span>
       <span class="badge" id="msgBadge">0</span>
     </button>
+    <button class="reset-btn" id="resetSession">Change Session</button>
   </div>
 </header>
 <main class="grid">
@@ -673,10 +888,12 @@ body{
     <div class="status-title">Session Info</div>
     <div class="info-row"><span class="label">Authenticated</span><span class="value" id="auth">-</span></div>
     <div class="info-row"><span class="label">Connecting</span><span class="value" id="connecting">-</span></div>
+    <div class="info-row"><span class="label">Session Saved</span><span class="value" id="sessionSaved">-</span></div>
     <div class="info-row"><span class="label">Send Queue</span><span class="value" id="queue">0</span></div>
     <div class="info-row"><span class="label">Messages Sent</span><span class="value" id="messagesCount">0</span></div>
     <div class="info-row"><span class="label">Last Connected</span><span class="value" id="connected">-</span></div>
     <div class="info-row"><span class="label">Last Disconnected</span><span class="value" id="disconnected">-</span></div>
+    <div class="info-row"><span class="label">Last Reset</span><span class="value" id="lastReset">-</span></div>
   </section>
   <section class="card" style="grid-column:span 3">
     <div class="status-title">Last Error</div>
@@ -689,6 +906,20 @@ body{
     </div>
     <div class="messages-list" id="messages"></div>
   </section>
+  <section class="card qr-history-card" id="qrHistoryCard" style="display:none">
+    <div class="messages-head">
+      <div class="status-title">QR Code History</div>
+      <button class="clear-btn" id="clearQrHistory">Clear History</button>
+    </div>
+    <div class="qr-history-list" id="qrHistoryList"></div>
+  </section>
+  <section class="card logs-card" id="logsCard" style="display:none">
+    <div class="messages-head">
+      <div class="status-title">System Logs</div>
+      <button class="clear-btn" id="clearLogs">Clear Logs</button>
+    </div>
+    <div class="logs-list" id="logsList"></div>
+  </section>
 </main>
 </div>
 <script>
@@ -696,6 +927,10 @@ var lastQr = null;
 var lastMessageCount = -1;
 var currentMessagesCount = 0;
 var messagesVisible = false;
+var qrHistoryVisible = false;
+var logsVisible = false;
+var lastQrHistorySeq = -1;
+var lastLogsSeq = -1;
 
 function escapeHtml(text){
   var div = document.createElement('div');
@@ -749,6 +984,50 @@ async function loadMessages(){
   }
 }
 
+async function loadQrHistory(){
+  try {
+    var response = await fetch('/qr-history', { cache: 'no-store' });
+    var data = await response.json();
+    var container = document.getElementById('qrHistoryList');
+    if (!data.history || data.history.length === 0) {
+      container.innerHTML = '<div class="qr-history-empty">No QR history yet</div>';
+      return;
+    }
+    var html = data.history.map(function(item){
+      return '<div class="qr-history-item">' +
+        '<img src="' + item.qr + '" alt="QR Code">' +
+        '<div class="qr-history-time">' + formatTime(item.timestamp) + '</div>' +
+      '</div>';
+    }).join('');
+    container.innerHTML = html;
+  } catch (error) {
+    console.error('QR history load error:', error);
+  }
+}
+
+async function loadLogs(){
+  try {
+    var response = await fetch('/logs', { cache: 'no-store' });
+    var data = await response.json();
+    var container = document.getElementById('logsList');
+    if (!data.logs || data.logs.length === 0) {
+      container.innerHTML = '<div class="logs-empty">No logs yet</div>';
+      return;
+    }
+    var html = data.logs.map(function(log){
+      var levelClass = 'log-' + (log.level || 'info');
+      return '<div class="log-entry ' + levelClass + '">' +
+        '<span class="log-level">' + escapeHtml(log.level) + '</span>' +
+        '<span class="log-message">' + escapeHtml(log.message) + '</span>' +
+        '<span class="log-time">' + formatTime(log.timestamp) + '</span>' +
+      '</div>';
+    }).join('');
+    container.innerHTML = html;
+  } catch (error) {
+    console.error('Logs load error:', error);
+  }
+}
+
 async function refresh(){
   try {
     var response = await fetch('/qr', { cache: 'no-store' });
@@ -768,12 +1047,16 @@ async function refresh(){
     }
     document.getElementById('auth').textContent = data.authenticated ? 'Yes' : 'No';
     document.getElementById('connecting').textContent = data.connecting ? 'Yes' : 'No';
+    document.getElementById('sessionSaved').textContent = data.sessionSaved ? 'Yes' : 'No';
     document.getElementById('queue').textContent = data.sendQueue;
     document.getElementById('connected').textContent = data.lastConnected || '-';
     document.getElementById('disconnected').textContent = data.lastDisconnected || '-';
+    document.getElementById('lastReset').textContent = data.lastReset || '-';
     currentMessagesCount = data.messagesCount || 0;
     document.getElementById('messagesCount').textContent = currentMessagesCount;
     document.getElementById('msgBadge').textContent = currentMessagesCount;
+    document.getElementById('qrHistoryBadge').textContent = data.qrHistoryCount || 0;
+    document.getElementById('logsBadge').textContent = data.logsCount || 0;
     var errorEl = document.getElementById('error');
     if (data.lastError) {
       errorEl.textContent = data.lastError;
@@ -804,6 +1087,14 @@ async function refresh(){
       lastMessageCount = currentMessagesCount;
       await loadMessages();
     }
+    if (qrHistoryVisible && data.qrHistorySeq !== lastQrHistorySeq) {
+      lastQrHistorySeq = data.qrHistorySeq;
+      await loadQrHistory();
+    }
+    if (logsVisible && data.logsSeq !== lastLogsSeq) {
+      lastLogsSeq = data.logsSeq;
+      await loadLogs();
+    }
   } catch (error) {
     document.getElementById('status').textContent = 'Failed to fetch status';
     var errorEl = document.getElementById('error');
@@ -828,6 +1119,30 @@ document.getElementById('toggleMessages').addEventListener('click', async functi
   }
 });
 
+document.getElementById('toggleQrHistory').addEventListener('click', async function(){
+  qrHistoryVisible = !qrHistoryVisible;
+  var card = document.getElementById('qrHistoryCard');
+  if (qrHistoryVisible) {
+    card.style.display = 'block';
+    await loadQrHistory();
+    card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } else {
+    card.style.display = 'none';
+  }
+});
+
+document.getElementById('toggleLogs').addEventListener('click', async function(){
+  logsVisible = !logsVisible;
+  var card = document.getElementById('logsCard');
+  if (logsVisible) {
+    card.style.display = 'block';
+    await loadLogs();
+    card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } else {
+    card.style.display = 'none';
+  }
+});
+
 document.getElementById('clearMessages').addEventListener('click', async function(){
   if (!confirm('Clear all message history?')) return;
   try {
@@ -838,6 +1153,46 @@ document.getElementById('clearMessages').addEventListener('click', async functio
     document.getElementById('msgBadge').textContent = '0';
     document.getElementById('messagesCount').textContent = '0';
   } catch (_) {}
+});
+
+document.getElementById('clearQrHistory').addEventListener('click', async function(){
+  if (!confirm('Clear QR code history?')) return;
+  try {
+    await fetch('/qr-history', { method: 'DELETE' });
+    lastQrHistorySeq = -1;
+    document.getElementById('qrHistoryList').innerHTML = '<div class="qr-history-empty">No QR history yet</div>';
+    document.getElementById('qrHistoryBadge').textContent = '0';
+  } catch (_) {}
+});
+
+document.getElementById('clearLogs').addEventListener('click', async function(){
+  if (!confirm('Clear all system logs?')) return;
+  try {
+    await fetch('/logs', { method: 'DELETE' });
+    lastLogsSeq = -1;
+    document.getElementById('logsList').innerHTML = '<div class="logs-empty">No logs yet</div>';
+    document.getElementById('logsBadge').textContent = '0';
+  } catch (_) {}
+});
+
+document.getElementById('resetSession').addEventListener('click', async function(){
+  if (!confirm('Change session? This will log out the current WhatsApp account and require scanning a new QR code.')) return;
+  var btn = this;
+  var originalText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Resetting...';
+  try {
+    var response = await fetch('/session/reset', { method: 'POST' });
+    var data = await response.json();
+    if (!data.ok) {
+      alert('Reset failed: ' + (data.error || data.message || 'Unknown error'));
+    }
+  } catch (error) {
+    alert('Reset failed: ' + error.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = originalText;
+  }
 });
 
 refresh();
@@ -857,8 +1212,11 @@ app.get('/status', (_req, res) => {
         lastError: state.lastError,
         lastConnected: state.lastConnected,
         lastDisconnected: state.lastDisconnected,
+        lastReset: state.lastReset,
         sendQueue: state.sendQueue,
-        messagesCount: sentMessages.length
+        messagesCount: sentMessages.length,
+        qrHistoryCount: qrHistory.length,
+        logsCount: logs.length
     });
 });
 
@@ -879,8 +1237,13 @@ app.get('/qr', async (_req, res) => {
         lastError: state.lastError,
         lastConnected: state.lastConnected,
         lastDisconnected: state.lastDisconnected,
+        lastReset: state.lastReset,
         sendQueue: state.sendQueue,
-        messagesCount: sentMessages.length
+        messagesCount: sentMessages.length,
+        qrHistoryCount: qrHistory.length,
+        qrHistorySeq,
+        logsCount: logs.length,
+        logsSeq
     });
 });
 
@@ -906,6 +1269,105 @@ app.delete('/messages', async (_req, res) => {
             ok: false,
             ...getErrorDetails(error)
         });
+    }
+});
+
+app.get('/qr-history', (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.json({
+        ok: true,
+        count: qrHistory.length,
+        history: qrHistory
+    });
+});
+
+app.delete('/qr-history', (_req, res) => {
+    qrHistory = [];
+    lastStoredQr = null;
+    qrHistorySeq = 0;
+    res.json({
+        ok: true,
+        message: 'QR history cleared'
+    });
+});
+
+app.get('/logs', (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.json({
+        ok: true,
+        count: logs.length,
+        logs
+    });
+});
+
+app.delete('/logs', (_req, res) => {
+    logs = [];
+    logsSeq = 0;
+    res.json({
+        ok: true,
+        message: 'Logs cleared'
+    });
+});
+
+app.post('/session/reset', async (_req, res) => {
+    if (resetting) {
+        return res.status(429).json({
+            ok: false,
+            error: 'reset_in_progress',
+            message: 'A session reset is already in progress'
+        });
+    }
+    resetting = true;
+    try {
+        if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+        }
+        if (client) {
+            const oldClient = client;
+            client = null;
+            try { oldClient.end(undefined); } catch (_) {}
+        }
+        connectionGeneration++;
+        state.ready = false;
+        state.connecting = false;
+        state.authenticated = false;
+        state.qr = null;
+        state.qrImage = null;
+        state.lastError = null;
+        state.lastConnected = null;
+        state.lastDisconnected = null;
+        state.lastReset = new Date().toISOString();
+        reconnectAttempts = 0;
+        lastStoredQr = null;
+        try {
+            const files = await fs.readdir(AUTH_DIR);
+            for (const file of files) {
+                await fs.rm(path.join(AUTH_DIR, file), { recursive: true, force: true });
+            }
+        } catch (_) {}
+        authState = null;
+        saveCreds = null;
+        const result = await initializeAuth();
+        authState = result.state;
+        saveCreds = result.saveCreds;
+        console.log('Session reset completed. Starting fresh connection...');
+        connectToWhatsApp().catch(error => {
+            console.error('Reset connect error:', error);
+            state.lastError = error.message;
+        });
+        res.json({
+            ok: true,
+            message: 'Session reset. Please scan the new QR code.'
+        });
+    } catch (error) {
+        state.lastError = error.message;
+        res.status(500).json({
+            ok: false,
+            ...getErrorDetails(error)
+        });
+    } finally {
+        resetting = false;
     }
 });
 

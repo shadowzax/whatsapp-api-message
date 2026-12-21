@@ -15,7 +15,7 @@ import path from 'path';
 const app = express();
 
 const HOST = '68.168.30.100';
-const PORT = 5004;
+const PORT = 9954;
 const HOST_URL = `http://${HOST}:${PORT}`;
 
 const AUTH_DIR = path.join(process.cwd(), 'auth_info');
